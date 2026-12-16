@@ -197,7 +197,10 @@ export class AnilistMeta extends BaseMetadataProvider {
       { signal: options.signal },
     );
     if (res.status !== 200) {
-      throw new Error(`AniList search failed with status ${res.status}`);
+  const detail = await res.text();
+  throw new Error(
+    `AniList search failed: ${res.status} - ${detail.slice(0, 500)}`
+  );
     }
     const json = (await res.json()) as any;
     const media: any[] = json?.data?.Page?.media ?? [];
