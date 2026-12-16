@@ -1,7 +1,7 @@
 
 import { HttpClient } from "./transport/http.js";
 import { FetchTransport } from "./transport/transport.js";
-import { AnilistMeta } from "./meta/AnilistMeta.js";
+import { KitsuMeta } from "./meta/KitsuMeta.js";
 import { AnimeParadiseProvider } from "./providers/AnimeParadiseProvider.js";
 import { AllmangaProvider } from "./providers/AllmangaProvider.js";
 
@@ -10,7 +10,8 @@ const http = new HttpClient({
   timeoutMs: 20000
 });
 
-const anilist = new AnilistMeta(http);
+const kitsu = new KitsuMeta(http);
+
 const providers = [
   new AnimeParadiseProvider(http),
   new AllmangaProvider(http)
@@ -19,11 +20,22 @@ const providers = [
 const CORS = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "GET, OPTIONS",
-  "Access-Control-Allow-Headers": "Content-Type"
+  "Access-Control-Allow-Headers": "Content-Type",
+  "Content-Type": "application/json; charset=utf-8"
 };
 
 function json(data: unknown, status = 200) {
-  return Response.json(data, { status, headers: CORS });
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: CORS
+  });
+}
+
+function getMetaId(id: string) {
+  const decoded = decodeURIComponent(id);
+  return decoded.startsWith("kitsu:")
+    ? decoded
+    : `kitsu:${decoded}`;
 }
 
 export default {
@@ -33,72 +45,108 @@ export default {
     }
 
     if (request.method !== "GET") {
-      return json({ error: "Method tidak diizinkan" }, 405);
+      return json({ success: false, error: "Method tidak diizinkan" }, 405);
     }
 
     const url = new URL(request.url);
     const path = url.pathname;
 
     try {
+      // SEARCH ANIME
       if (path === "/sdk/search") {
         const q = url.searchParams.get("q");
-        if (!q) return json({ error: "Masukkan kata pencarian" }, 400);
+
+        if (!q) {
+          return json({
+            success: false,
+            error: "Masukkan kata pencarian"
+          }, 400);
+        }
+
+        const results = await kitsu.search(q);
 
         return json({
           success: true,
-          results: await anilist.search(q)
+          source: "kitsu",
+          results
         });
       }
 
-      const episodeMatch = path.match(/^\/sdk\/episodes\/(\d+)$/);
+      // ANIME EPISODES
+      const episodeMatch = path.match(/^\/sdk\/episodes\/(.+)$/);
 
       if (episodeMatch) {
-        const id = `anilist:${episodeMatch[1]}`;
+        const id = getMetaId(episodeMatch[1]);
         const results = [];
 
         for (const provider of providers) {
           try {
-            const episodes = await anilist.fetchContentUnits(id, provider);
-            if (episodes.length) {
+            const episodes = await kitsu.fetchContentUnits(
+              id,
+              provider
+            );
+
+            if (episodes.length > 0) {
               results.push({
                 provider: provider.id,
                 episodes
               });
             }
-          } catch {
-            // Lanjut ke provider berikutnya
+          } catch (error) {
+            results.push({
+              provider: provider.id,
+              episodes: [],
+              error: error instanceof Error
+                ? error.message
+                : "Provider gagal"
+            });
           }
         }
 
-        return json({ success: true, results });
+        return json({
+          success: true,
+          results
+        });
       }
 
+      // STREAM EPISODE
       const streamMatch = path.match(
-        /^\/sdk\/stream\/(\d+)\/(\d+)$/
+        /^\/sdk\/stream\/(.+)\/(\d+)$/
       );
 
       if (streamMatch) {
-        const id = `anilist:${streamMatch[1]}`;
+        const id = getMetaId(streamMatch[1]);
         const episode = Number(streamMatch[2]);
         const providerId = url.searchParams.get("provider");
 
-        const provider = providers.find(p => p.id === providerId);
+        const provider = providers.find(
+          p => p.id === providerId
+        );
 
         if (!provider) {
-          return json({ error: "Provider tidak ditemukan" }, 400);
+          return json({
+            success: false,
+            error: "Provider tidak ditemukan"
+          }, 400);
         }
 
-        const result = await anilist.resolveStream(
+        const result = await kitsu.resolveStream(
           id,
           episode,
           provider,
           "sub"
         );
 
-        return json({ success: true, result });
+        return json({
+          success: true,
+          result
+        });
       }
 
-      return json({ error: "Endpoint tidak ditemukan" }, 404);
+      return json({
+        success: false,
+        error: "Endpoint tidak ditemukan"
+      }, 404);
 
     } catch (error) {
       return json({
