@@ -48,14 +48,42 @@ function splitText(text: string, max = 900): string[] {
   return parts;
 }
 
-async function translatePart(part: string): Promise<string> {
+// Binding Workers AI (opsional, lihat wrangler.toml); diisi di setiap request.
+let aiBinding: { run(model: string, input: unknown): Promise<unknown> } | undefined;
+
+async function translateViaGoogle(part: string): Promise<string> {
   const api =
     "https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=id&dt=t&q=" +
     encodeURIComponent(part);
-  const res = await fetch(api);
-  if (!res.ok) throw new Error(`Terjemahan gagal (${res.status})`);
+  const res = await fetch(api, { headers: { "User-Agent": "Mozilla/5.0 (compatible; VindraSDK/1.0)" } });
+  if (!res.ok) throw new Error(`Google Translate gagal (${res.status})`);
   const data = (await res.json()) as unknown[][][];
   return data[0].map(s => String(s[0] ?? "")).join("");
+}
+
+async function translateViaAI(part: string): Promise<string> {
+  if (!aiBinding) throw new Error("Workers AI belum dipasang");
+  const out = (await aiBinding.run("@cf/meta/m2m100-1.2b", {
+    text: part,
+    source_lang: "english",
+    target_lang: "indonesian"
+  })) as { translated_text?: string };
+  if (!out?.translated_text) throw new Error("Workers AI tidak mengembalikan terjemahan");
+  return out.translated_text;
+}
+
+/** Coba Workers AI dulu bila ada, lalu Google. Gagal total = error (tidak pernah mengembalikan teks asli). */
+async function translatePart(part: string): Promise<string> {
+  const errors: string[] = [];
+  for (const run of [translateViaAI, translateViaGoogle]) {
+    try {
+      const result = (await run(part)).trim();
+      if (result) return result;
+    } catch (error) {
+      errors.push(error instanceof Error ? error.message : String(error));
+    }
+  }
+  throw new Error(errors.join(" | "));
 }
 
 async function sha256(text: string): Promise<string> {
@@ -65,7 +93,7 @@ async function sha256(text: string): Promise<string> {
 
 async function translateToIndonesian(text: string): Promise<string> {
   const cache = (caches as unknown as { default: Cache }).default;
-  const key = new Request(`https://translate.cache.invalid/${await sha256(text)}`);
+  const key = new Request(`https://translate.cache.invalid/v2/${await sha256(text)}`);
   const hit = await cache.match(key);
   if (hit) return hit.text();
 
@@ -110,12 +138,10 @@ async function translateSubtitle(source: string): Promise<string> {
   let size = 0;
   const flush = async () => {
     if (chunk.length === 0) return;
-    try {
-      const lines = (await translatePart(chunk.join("\n"))).split("\n");
-      translated.push(...(lines.length === chunk.length ? lines : chunk));
-    } catch {
-      translated.push(...chunk);
-    }
+    const lines = (await translatePart(chunk.join("\n"))).split("\n");
+    // jumlah baris tidak cocok: terjemahkan baris satu per satu agar waktu tampil tetap pas
+    if (lines.length === chunk.length) translated.push(...lines);
+    else for (const line of chunk) translated.push(await translatePart(line));
     chunk = [];
     size = 0;
   };
@@ -137,13 +163,28 @@ function getMetaId(id: string) {
 }
 
 export default {
-  async fetch(request: Request): Promise<Response> {
+  async fetch(request: Request, env?: { AI?: typeof aiBinding }): Promise<Response> {
+    aiBinding = env?.AI;
     if (request.method === "OPTIONS") {
       return new Response(null, { headers: CORS });
     }
 
     const url = new URL(request.url);
     const path = url.pathname;
+
+    // TES: buka di browser /sdk/translate?q=hello untuk melihat terjemahan atau penyebab gagalnya.
+    if (path === "/sdk/translate" && request.method === "GET") {
+      try {
+        const text = await translatePart(url.searchParams.get("q") || "Hello, my friend.");
+        return json({ success: true, text, ai: Boolean(aiBinding) });
+      } catch (error) {
+        return json({
+          success: false,
+          ai: Boolean(aiBinding),
+          error: error instanceof Error ? error.message : "Terjemahan gagal"
+        }, 502);
+      }
+    }
 
     // TERJEMAHAN: POST /sdk/translate  body {"text": "..."}
     if (path === "/sdk/translate") {
@@ -185,7 +226,7 @@ export default {
       };
       try {
         const cache = (caches as unknown as { default: Cache }).default;
-        const key = new Request(`https://subtitle.cache.invalid/${await sha256(target)}`);
+        const key = new Request(`https://subtitle.cache.invalid/v2/${await sha256(target)}`);
         const hit = await cache.match(key);
         if (hit) return new Response(await hit.text(), { headers: vttHeaders });
 
