@@ -17,6 +17,8 @@ const providers = [
   new AllmangaProvider(http)
 ];
 
+import { PROVIDER_ORDER, getNuvioStreams } from "./nuvio-bundle.js";
+
 const CORS = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
@@ -63,19 +65,34 @@ async function translateViaGoogle(part: string): Promise<string> {
 
 async function translateViaAI(part: string): Promise<string> {
   if (!aiBinding) throw new Error("Workers AI belum dipasang");
-  const out = (await aiBinding.run("@cf/meta/m2m100-1.2b", {
-    text: part,
-    source_lang: "english",
-    target_lang: "indonesian"
-  })) as { translated_text?: string };
-  if (!out?.translated_text) throw new Error("Workers AI tidak mengembalikan terjemahan");
-  return out.translated_text;
+  const ai = aiBinding;
+  // Model ini lebih lambat dan terbatas panjangnya: potong per baris, maksimal ~700 karakter, dikerjakan paralel.
+  const groups: string[] = [];
+  let current = "";
+  for (const line of part.split("\n")) {
+    if (current && current.length + line.length > 700) {
+      groups.push(current);
+      current = "";
+    }
+    current += (current ? "\n" : "") + line;
+  }
+  if (current) groups.push(current);
+  const out = await Promise.all(groups.map(async group => {
+    const r = (await ai.run("@cf/meta/m2m100-1.2b", {
+      text: group,
+      source_lang: "english",
+      target_lang: "indonesian"
+    })) as { translated_text?: string };
+    if (!r?.translated_text) throw new Error("Workers AI tidak mengembalikan terjemahan");
+    return r.translated_text;
+  }));
+  return out.join("\n");
 }
 
-/** Coba Workers AI dulu bila ada, lalu Google. Gagal total = error (tidak pernah mengembalikan teks asli). */
+/** Coba Google dulu (kualitas lebih baik), lalu Workers AI bila ada. Gagal total = error (tidak pernah mengembalikan teks asli). */
 async function translatePart(part: string): Promise<string> {
   const errors: string[] = [];
-  for (const run of [translateViaAI, translateViaGoogle]) {
+  for (const run of [translateViaGoogle, translateViaAI]) {
     try {
       const result = (await run(part)).trim();
       if (result) return result;
@@ -132,27 +149,92 @@ async function translateSubtitle(source: string): Promise<string> {
     if (text) cues.push({ time: toTimestamp(lines[at]), text });
   }
 
-  // Terjemahkan bertahap, satu baris per cue; bila jumlah baris tidak cocok, pakai teks asli.
-  const translated: string[] = [];
+  // Kelompokkan cue menjadi beberapa potongan, lalu terjemahkan beberapa potongan sekaligus.
+  const chunks: string[][] = [];
   let chunk: string[] = [];
   let size = 0;
-  const flush = async () => {
-    if (chunk.length === 0) return;
-    const lines = (await translatePart(chunk.join("\n"))).split("\n");
-    // jumlah baris tidak cocok: terjemahkan baris satu per satu agar waktu tampil tetap pas
-    if (lines.length === chunk.length) translated.push(...lines);
-    else for (const line of chunk) translated.push(await translatePart(line));
-    chunk = [];
-    size = 0;
-  };
   for (const cue of cues) {
-    if (size + cue.text.length > 1500) await flush();
+    if (size + cue.text.length > 1800 && chunk.length > 0) {
+      chunks.push(chunk);
+      chunk = [];
+      size = 0;
+    }
     chunk.push(cue.text);
     size += cue.text.length + 1;
   }
-  await flush();
+  if (chunk.length > 0) chunks.push(chunk);
+
+  const results: string[][] = new Array(chunks.length);
+  let next = 0;
+  const worker = async () => {
+    while (next < chunks.length) {
+      const at = next++;
+      const lines = (await translatePart(chunks[at].join("\n"))).split("\n");
+      // Jumlah baris tidak cocok: pakai teks asli untuk potongan itu agar waktu tampil tetap pas.
+      results[at] = lines.length === chunks[at].length ? lines : chunks[at];
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(8, chunks.length) }, worker));
+  const translated = results.flat();
 
   return "WEBVTT\n\n" + cues.map((c, i) => `${c.time}\n${translated[i].trim()}`).join("\n\n") + "\n";
+}
+
+// ---------- Provider Nuvio (judul dari Kitsu, bukan TMDB) ----------
+interface KitsuAnime {
+  titles: string[];
+  name: string;
+  episodeCount: number | null;
+  startDate: string;
+  status: string;
+}
+
+async function loadKitsuAnime(id: string): Promise<KitsuAnime | null> {
+  const res = await fetch(`https://kitsu.io/api/edge/anime/${encodeURIComponent(id)}`, {
+    headers: { Accept: "application/vnd.api+json" }
+  });
+  if (!res.ok) return null;
+  const a = ((await res.json()) as { data?: { attributes?: Record<string, any> } }).data?.attributes;
+  if (!a) return null;
+  const titles: string[] = [];
+  const add = (t: unknown) => {
+    const text = typeof t === "string" ? t.trim() : "";
+    if (text && !titles.some(x => x.toLowerCase() === text.toLowerCase())) titles.push(text);
+  };
+  // Situs sumber umumnya memakai judul romaji, jadi didahulukan.
+  add(a.titles?.en_jp);
+  add(a.canonicalTitle);
+  add(a.titles?.en);
+  add(a.titles?.ja_jp);
+  for (const t of a.abbreviatedTitles ?? []) add(t);
+  return {
+    titles,
+    name: a.canonicalTitle ?? titles[0] ?? "",
+    episodeCount: typeof a.episodeCount === "number" ? a.episodeCount : null,
+    startDate: a.startDate ?? "",
+    status: a.status ?? ""
+  };
+}
+
+/** Jumlah episode: dari Kitsu bila ada, selain itu perkiraan mingguan sejak tayang perdana. */
+function episodeTotal(anime: KitsuAnime): number {
+  if (anime.episodeCount && anime.episodeCount > 0) return anime.episodeCount;
+  const start = Date.parse(anime.startDate);
+  if (!Number.isFinite(start)) return 12;
+  const weeks = Math.floor((Date.now() - start) / (7 * 86_400_000)) + 1;
+  return Math.max(1, Math.min(weeks, 60));
+}
+
+function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error("waktu habis")), ms);
+    promise.then(v => { clearTimeout(timer); resolve(v); }, e => { clearTimeout(timer); reject(e); });
+  });
+}
+
+function subtitleFormat(url: string): string {
+  const u = url.toLowerCase();
+  return u.includes(".srt") ? "srt" : u.includes(".ass") || u.includes(".ssa") ? "ass" : "vtt";
 }
 
 function getMetaId(id: string) {
@@ -211,6 +293,60 @@ export default {
 
     if (request.method !== "GET") {
       return json({ success: false, error: "Method tidak diizinkan" }, 405);
+    }
+
+    // DAFTAR EPISODE (dari Kitsu): GET /sdk/nuvio/episodes/{kitsuId}
+    const nuvioEpisodes = path.match(/^\/sdk\/nuvio\/episodes\/(\d+)$/);
+    if (nuvioEpisodes) {
+      const anime = await loadKitsuAnime(nuvioEpisodes[1]);
+      if (!anime) return json({ success: false, error: "Anime tidak ditemukan di Kitsu" }, 404);
+      const total = episodeTotal(anime);
+      return json({
+        success: true,
+        episodes: Array.from({ length: total }, (_, i) => ({ number: i + 1, title: `Episode ${i + 1}` }))
+      });
+    }
+
+    // STREAM: GET /sdk/nuvio/stream/{kitsuId}/{episode}?provider=otakudesu (tanpa provider = coba berurutan)
+    const nuvioStream = path.match(/^\/sdk\/nuvio\/stream\/(\d+)\/(\d+)$/);
+    if (nuvioStream) {
+      const episode = Number(nuvioStream[2]);
+      const anime = await loadKitsuAnime(nuvioStream[1]);
+      if (!anime || anime.titles.length === 0) {
+        return json({ success: false, error: "Judul anime tidak ditemukan di Kitsu" }, 404);
+      }
+      const contentId = "titles:" + encodeURIComponent(JSON.stringify({ name: anime.name, titles: anime.titles }));
+      const wanted = url.searchParams.get("provider");
+      const order = wanted && PROVIDER_ORDER.includes(wanted) ? [wanted] : PROVIDER_ORDER;
+      const tried: string[] = [];
+      const startedAt = Date.now();
+      for (const provider of order) {
+        if (Date.now() - startedAt > 35_000) { tried.push("waktu habis"); break; }
+        try {
+          const found = await withTimeout(getNuvioStreams(provider, contentId, null, episode), 25000);
+          if (!found.length) { tried.push(`${provider}: kosong`); continue; }
+          const streams = found.map(st => {
+            const headers: Record<string, string> = st.headers ?? {};
+            return {
+              sourceUrl: st.url,
+              provider,
+              quality: st.quality,
+              language: st.language,
+              headers: { ...headers, Referer: headers.Referer ?? headers.referer ?? "" },
+              subtitles: (st.subtitles ?? []).map((t: { url: string; language?: string; name?: string }) => ({
+                url: t.url,
+                language: t.language ?? "",
+                label: t.name ?? t.language ?? "Subtitle",
+                format: subtitleFormat(t.url)
+              }))
+            };
+          });
+          return json({ success: true, result: { provider, streams } });
+        } catch (error) {
+          tried.push(`${provider}: ${error instanceof Error ? error.message : "gagal"}`);
+        }
+      }
+      return json({ success: false, error: "Stream tidak ditemukan (" + tried.join("; ") + ")" }, 404);
     }
 
     // SUBTITLE TERJEMAHAN: GET /sdk/subtitle?url=...
@@ -293,6 +429,67 @@ export default {
               provider: provider.id,
               episodes: [],
               error: error instanceof Error
+                ? error.message
+                : "Provider gagal"
+            });
+          }
+        }
+
+        return json({
+          success: true,
+          results
+        });
+      }
+
+      // STREAM EPISODE
+      const streamMatch = path.match(
+        /^\/sdk\/stream\/(.+)\/(\d+)$/
+      );
+
+      if (streamMatch) {
+        const id = getMetaId(streamMatch[1]);
+        const episode = Number(streamMatch[2]);
+        const providerId = url.searchParams.get("provider");
+
+        const provider = providers.find(
+          p => p.id === providerId
+        );
+
+        if (!provider) {
+          return json({
+            success: false,
+            error: "Provider tidak ditemukan"
+          }, 400);
+        }
+
+        const result = await kitsu.resolveStream(
+          id,
+          episode,
+          provider,
+          "sub"
+        );
+
+        return json({
+          success: true,
+          result
+        });
+      }
+
+      return json({
+        success: false,
+        error: "Endpoint tidak ditemukan"
+      }, 404);
+
+    } catch (error) {
+      return json({
+        success: false,
+        error: error instanceof Error
+          ? error.message
+          : "Terjadi kesalahan"
+      }, 502);
+    }
+  }
+};
                 ? error.message
                 : "Provider gagal"
             });
