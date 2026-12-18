@@ -2,3 +2,6 @@
 name = "vindra-sdk"
 main = "src/worker.ts"
 compatibility_date = "2026-12-16"
+
+[ai]
+binding = "AI"
